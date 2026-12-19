@@ -124,3 +124,12 @@ class TestTokenEstimation:
         text = "hello world " * 100
         tokens = estimate_tokens(text)
         assert 150 < tokens < 500  # should be roughly 200-300
+
+    def test_literal_special_marker_uses_tiktoken(self) -> None:
+        import pytest
+        tiktoken = pytest.importorskip("tiktoken")
+
+        text = "Literal <|endoftext|> marker: " + "\u6771\u4eac" * 40
+        enc = tiktoken.get_encoding("cl100k_base")
+        expected = len(enc.encode(text, disallowed_special=()))
+        assert estimate_tokens(text) == expected

@@ -82,7 +82,7 @@ def estimate_tokens(text: str) -> int:
     try:
         import tiktoken
         enc = tiktoken.get_encoding("cl100k_base")
-        return len(enc.encode(text))
+        return len(enc.encode(text, disallowed_special=()))
     except (ImportError, Exception):
         return len(text) // 4
 
