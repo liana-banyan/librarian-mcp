@@ -1,5 +1,7 @@
 # Librarian MCP
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 ```bash
 pip install librarian-mcp
 ```
