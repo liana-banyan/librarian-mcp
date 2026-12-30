@@ -38,7 +38,7 @@ mcp = FastMCP(
 )
 
 
-# ─── TOOL 1: LIBRARIAN CONTEXT (v0.2.0) ─────────────────────────────────────
+# ─── TOOL 1: LIBRARIAN CONTEXT (v0.2.0) ────────────────────────────────────────────────────────
 
 
 @mcp.tool()
@@ -73,7 +73,7 @@ def librarian_context(
     return result
 
 
-# ─── TOOL 2: PROSE PROVENANCE ────────────────────────────────────────────────
+# ─── TOOL 2: PROSE PROVENANCE ──────────────────────────────────────────────────────────────────
 
 
 def _load_text(path: str) -> str | None:
@@ -123,6 +123,31 @@ def _verdict_from_score(score: int) -> str:
     return "severe"
 
 
+def _parse_phrases_param(param_val: Optional[str], param_name: str) -> tuple[list[str] | None, str | None]:
+    if not param_val:
+        return [], None
+    stripped = param_val.strip()
+    try:
+        decoded = json.loads(stripped)
+        is_json = True
+    except json.JSONDecodeError:
+        is_json = False
+
+    if is_json:
+        if not isinstance(decoded, list):
+            return None, f"{param_name} must be a JSON array of strings"
+        for item in decoded:
+            if not isinstance(item, str):
+                return None, f"{param_name} must be a JSON array of strings"
+        return decoded, None
+
+    if stripped.startswith("[") or stripped.startswith("{"):
+        return None, f"{param_name} must be a JSON array of strings"
+
+    phrases = [k.strip() for k in param_val.split(",") if k.strip()]
+    return phrases, None
+
+
 @mcp.tool()
 def prose_provenance(
     canonical_path: Annotated[str, "Path to the canonical (original/golden) version of the document"],
@@ -151,26 +176,20 @@ def prose_provenance(
     if candidate_text is None:
         return {"error": f"Cannot read candidate file: {candidate_path}"}
 
+    ks_phrases, ks_err = _parse_phrases_param(keystones, "keystones")
+    if ks_err:
+        return {"error": ks_err}
+
+    cn_values, cn_err = _parse_phrases_param(canonical_numbers, "canonical_numbers")
+    if cn_err:
+        return {"error": cn_err}
+
     drift_score = 0
 
-    ks_phrases: list[str] = []
-    if keystones:
-        try:
-            ks_phrases = json.loads(keystones)
-        except json.JSONDecodeError:
-            ks_phrases = [k.strip() for k in keystones.split(",") if k.strip()]
-
-    cn_values: list[str] = []
-    if canonical_numbers:
-        try:
-            cn_values = json.loads(canonical_numbers)
-        except json.JSONDecodeError:
-            cn_values = [n.strip() for n in canonical_numbers.split(",") if n.strip()]
-
-    ks_missing, ks_preserved = _find_missing_phrases(canonical_text, candidate_text, ks_phrases)
+    ks_missing, ks_preserved = _find_missing_phrases(canonical_text, candidate_text, ks_phrases if ks_phrases is not None else [])
     drift_score += len(ks_missing) * 3
 
-    cn_missing, cn_preserved = _find_missing_phrases(canonical_text, candidate_text, cn_values)
+    cn_missing, cn_preserved = _find_missing_phrases(canonical_text, candidate_text, cn_values if cn_values is not None else [])
     drift_score += len(cn_missing) * 2
 
     canon_sections = _extract_sections(canonical_text)
@@ -209,7 +228,7 @@ def prose_provenance(
     }
 
 
-# ─── TOOL 3: RECORD MEASUREMENT ─────────────────────────────────────────────
+# ─── TOOL 3: RECORD MEASUREMENT ────────────────────────────────────────────────────────────────
 
 
 @mcp.tool()
@@ -245,7 +264,7 @@ def record_measurement(
     return {"status": "recorded", "session_id": session_id, "question_id": question_id}
 
 
-# ─── TOOL 4: METRICS SUMMARY ────────────────────────────────────────────────
+# ─── TOOL 4: METRICS SUMMARY ───────────────────────────────────────────────────────────────────
 
 
 @mcp.tool()
@@ -263,7 +282,7 @@ def metrics_summary(
     return _metrics_summary(since_timestamp=since_timestamp)
 
 
-# ─── TOOL 5: OPT-IN SHARE ───────────────────────────────────────────────────
+# ─── TOOL 5: OPT-IN SHARE ──────────────────────────────────────────────────────────────────────
 
 
 @mcp.tool()
@@ -278,7 +297,7 @@ def opt_in_share(
     return _opt_in_share(enabled=enabled)
 
 
-# ─── CLI ENTRY POINT ─────────────────────────────────────────────────────────
+# ─── CLI ENTRY POINT ───────────────────────────────────────────────────────────────────────────
 
 
 def main() -> None:
