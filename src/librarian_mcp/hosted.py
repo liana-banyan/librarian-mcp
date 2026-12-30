@@ -39,6 +39,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from librarian_mcp.context import build_packet, log_context_query
+from librarian_mcp.server import prose_provenance as _prose_provenance
 
 logger = logging.getLogger("librarian-hosted")
 logging.basicConfig(
@@ -123,56 +124,26 @@ def librarian_context(
     ] = "",
     max_tokens: Annotated[int, "Maximum token budget for the memory packet (default 16000)"] = 16_000,
 ) -> dict[str, Any]:
-    """Load the canonical memory packet for a specific intent."""
+    """Load the canonical memory packet for a specific intent.
+
+    Returns a curated markdown packet assembled from the preload directory,
+    scoped to the requested intent. Supports single intent strings and
+    JSON-encoded lists for union queries. Enforces token budget with
+    priority-based truncation.
+
+    Returns: packet (markdown), sections_included (file paths), token_count,
+    source_version (git SHA), truncation_note (if any files were removed).
+    """
     parsed_intent: str | list[str] = intent
     if intent.startswith("["):
         try:
             parsed_intent = json.loads(intent)
         except json.JSONDecodeError:
             pass
+
     result = build_packet(intent=parsed_intent, max_tokens=max_tokens)
     log_context_query(parsed_intent, result["token_count"])
     return result
-
-
-def _load_text(path: str) -> str | None:
-    p = Path(path)
-    if not p.exists():
-        return None
-    try:
-        return p.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-
-
-def _extract_sections(text: str) -> list[str]:
-    return [line.strip() for line in text.splitlines() if line.strip().startswith("#")]
-
-
-def _find_missing_phrases(canonical: str, candidate: str, phrases: list[str]) -> tuple[list[str], list[str]]:
-    missing, preserved = [], []
-    canonical_lower, candidate_lower = canonical.lower(), candidate.lower()
-    for phrase in phrases:
-        pl = phrase.lower()
-        if pl in canonical_lower and pl not in candidate_lower:
-            missing.append(phrase)
-        elif pl in canonical_lower:
-            preserved.append(phrase)
-    return missing, preserved
-
-
-def _count_paragraphs(text: str) -> int:
-    return len([p.strip() for p in text.split("\n\n") if p.strip()])
-
-
-def _verdict_from_score(score: int) -> str:
-    if score == 0:
-        return "clean"
-    if score < 5:
-        return "minor"
-    if score < 15:
-        return "significant"
-    return "severe"
 
 
 @hosted_mcp.tool()
@@ -180,128 +151,54 @@ def prose_provenance(
     canonical_path: Annotated[str, "Path to the canonical (original/golden) version of the document"],
     candidate_path: Annotated[str, "Path to the candidate (new/revised) version to check against canonical"],
     doc_type: Annotated[str, "Document type: letter | scaffold | proposal | tribute | generic"] = "generic",
-    keystones: Annotated[Optional[str], "JSON array of keystone phrases to check"] = None,
+    keystones: Annotated[
+        Optional[str], "JSON array of keystone phrases to check (voice anchors that must be preserved)"
+    ] = None,
     canonical_numbers: Annotated[Optional[str], "JSON array of canonical numbers/values to verify"] = None,
 ) -> dict[str, Any]:
-    """Deterministic drift detection between two versions of any document."""
-    canonical_text = _load_text(canonical_path)
-    if canonical_text is None:
-        return {"error": f"Cannot read canonical file: {canonical_path}"}
-    candidate_text = _load_text(candidate_path)
-    if candidate_text is None:
-        return {"error": f"Cannot read candidate file: {candidate_path}"}
+    """Deterministic drift detection between two versions of any document.
 
-    drift_score = 0
-    ks_phrases: list[str] = []
-    if keystones:
-        try:
-            ks_phrases = json.loads(keystones)
-        except json.JSONDecodeError:
-            ks_phrases = [k.strip() for k in keystones.split(",") if k.strip()]
+    Checks for:
+    - Keystone phrases (voice anchors) silently dropped from the candidate
+    - Canonical numbers/values changed or removed
+    - Section structure changes (headers added/removed)
+    - Paragraph count delta (significant expansion or contraction)
 
-    cn_values: list[str] = []
-    if canonical_numbers:
-        try:
-            cn_values = json.loads(canonical_numbers)
-        except json.JSONDecodeError:
-            cn_values = [n.strip() for n in canonical_numbers.split(",") if n.strip()]
-
-    ks_missing, ks_preserved = _find_missing_phrases(canonical_text, candidate_text, ks_phrases)
-    drift_score += len(ks_missing) * 3
-    cn_missing, cn_preserved = _find_missing_phrases(canonical_text, candidate_text, cn_values)
-    drift_score += len(cn_missing) * 2
-
-    canon_sections = _extract_sections(canonical_text)
-    cand_sections = _extract_sections(candidate_text)
-    sections_added = [s for s in cand_sections if s not in canon_sections]
-    sections_removed = [s for s in canon_sections if s not in cand_sections]
-    drift_score += len(sections_removed) * 2 + len(sections_added)
-
-    canon_paras = _count_paragraphs(canonical_text)
-    cand_paras = _count_paragraphs(candidate_text)
-    para_delta = cand_paras - canon_paras
-    if abs(para_delta) > 5:
-        drift_score += abs(para_delta) // 3
-
-    len_ratio = len(candidate_text) / max(len(canonical_text), 1)
-    if len_ratio < 0.5 or len_ratio > 2.0:
-        drift_score += 5
-
-    return {
-        "canonical_path": canonical_path,
-        "candidate_path": candidate_path,
-        "doc_type": doc_type,
-        "drift_score": drift_score,
-        "verdict": _verdict_from_score(drift_score),
-        "keystones_missing": ks_missing,
-        "keystones_preserved": ks_preserved,
-        "canonical_numbers_missing": cn_missing,
-        "canonical_numbers_preserved": cn_preserved,
-        "sections_added": sections_added,
-        "sections_removed": sections_removed,
-        "paragraph_count_canonical": canon_paras,
-        "paragraph_count_candidate": cand_paras,
-        "paragraph_delta": para_delta,
-        "length_ratio": round(len_ratio, 3),
-        "version": "v0.2.0",
-    }
+    Returns a structured drift report with a severity verdict (clean/minor/significant/severe).
+    """
+    return _prose_provenance(
+        canonical_path=canonical_path,
+        candidate_path=candidate_path,
+        doc_type=doc_type,
+        keystones=keystones,
+        canonical_numbers=canonical_numbers,
+    )
 
 
-# ─── REST API for the web playground ──────────────────────────────────────────
+# ─── Web static / UI routes ──────────────────────────────────────────────────
 
-async def playground_api(request: Request) -> JSONResponse:
-    """POST /api/playground — accepts pasted canonical content, returns a memory packet."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+STATIC_DIR = Path(__file__).parent / "static"
 
-    intent = body.get("intent", "")
-    max_tokens = body.get("max_tokens", 16000)
-    result = build_packet(intent=intent, max_tokens=max_tokens)
-    return JSONResponse(result)
-
-
-async def health(request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok", "version": "v0.2.0", "chapter": "The Librarian"})
-
-
-# ─── Static landing page ─────────────────────────────────────────────────────
-
-HOSTED_DIR = Path(__file__).resolve().parent.parent.parent / "hosted"
-
-
-async def landing_page(request: Request) -> Response:
-    index_path = HOSTED_DIR / "index.html"
-    if index_path.exists():
-        return FileResponse(index_path, media_type="text/html")
-    return HTMLResponse("<h1>Librarian MCP</h1><p>Landing page not built yet.</p>")
-
-
-# ─── Starlette app assembly ──────────────────────────────────────────────────
-
-mcp_app = hosted_mcp.streamable_http_app()
-
-
-@asynccontextmanager
-async def lifespan(app):
-    async with hosted_mcp.session_manager.run():
-        yield
-
+async def index_handler(request: Request) -> Response:
+    index_file = STATIC_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    return HTMLResponse(
+        "<html><body><h1>Librarian MCP Hosted</h1>"
+        "<p>Read-only MCP server active. Connect via Streamable HTTP.</p>"
+        "</body></html>"
+    )
 
 routes = [
-    Route("/", landing_page),
-    Route("/health", health),
-    Route("/api/playground", playground_api, methods=["POST"]),
-    Mount("/mcp", app=mcp_app),
+    Route("/", index_handler),
+    Mount("/mcp", hosted_mcp.http_app()),
 ]
 
-if HOSTED_DIR.exists() and (HOSTED_DIR / "static").exists():
-    routes.append(Mount("/static", StaticFiles(directory=str(HOSTED_DIR / "static")), name="static"))
+if STATIC_DIR.exists():
+    routes.append(Mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static"))
 
 app = Starlette(
     routes=routes,
-    lifespan=lifespan,
     middleware=[
         Middleware(RequestLogMiddleware),
         Middleware(RateLimitMiddleware),
@@ -309,10 +206,16 @@ app = Starlette(
 )
 
 
+@asynccontextmanager
+async def lifespan(app: Starlette) -> Any:
+    yield
+
+app.router.lifespan_context = lifespan
+
+
 def main() -> None:
-    """Run the hosted server (dev mode)."""
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
+    uvicorn.run("librarian_mcp.hosted:app", host="0.0.0.0", port=PORT, reload=False)
 
 
 if __name__ == "__main__":
